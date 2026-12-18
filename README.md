@@ -21,9 +21,9 @@ atomic numbers + positions
           │                         │
           └── equivariant interactions ──► edge invariants ──► U, V ──► P
                                                                     │
-                                                        sum P · (H + J)
+                                                        sum P_H · H + P_J · J
                                                                     │
-                 atomic references + node term + auxiliary pair term
+                 atomic references + node term + auxiliary pair term + edge residual
                                       │
                                       └──► molecular energy ──∂/∂R──► forces
 ```
@@ -36,9 +36,9 @@ atomic numbers + positions
 splits combined shells such as Pople S/P shells into separate contractions, and
 keeps the last `n_shells` contractions (not shells (maybe I shouldn't have named it that)).The default is four contractions per element from 6-31G.
 
-Elements with fewer contractions are padded with zero coefficient ghost s
-shells. The shell list is sorted by angular momentum before it is passed to PySCF so the model's
-shell indices agree with PySCF's internal shell order.
+Elements with fewer contractions use zero-padded s-shell slots in the output
+table. PySCF receives only the active contractions, sorted by angular
+momentum. The generator maps their integrals back to the fixed-width slots.
 
 
 ### Two-center geometry and integral channels
@@ -113,32 +113,48 @@ tensor products between source node features and spherical harmonics of edge
 directions. A radial Bessel basis and source/target scalar embeddings make 
 tensor product weights.
 
+### Local neighbor products
+
+The default `CUBIC` preset uses five interaction blocks with 48 scalar,
+16 vector, 8 rank-two and 4 rank-three channels. Each block forms two
+aggregates from the same cutoff-weighted edge messages. The second uses
+an extra radial weight $\exp(-2r/r_c)$. Both sums are scaled by
+$1/\sqrt{1+\mathrm{mean}(x^2)}$ over feature components at each node.
+For scaled aggregates $A,B$, the update is $(A+Q+C)/\sqrt{3}$ with
+$Q=\mathrm{TP}_2(A,B)$ and $C=\mathrm{TP}_3(Q,A)$, plus a learned
+linear skip connection. Each product has its own weights shared across
+nodes. Angular channels through $\ell=3$ survive each contraction.
+
+Choose `WIDE` for the previous two-block model, `DEEP` for five blocks
+without local products, or `QUADRATIC` for one local product per block.
+All four presets target about 5 million trainable parameters. The paired
+memory probe still runs because deeper force graphs can use more VRAM.
+
 ### Learned density proxy P
 
-The final equivariant tensor product emits scalar edge invariants. Two linear
-projections produce factors
+The final equivariant tensor product emits scalar edge invariants. A nonlinear
+projection combines them with endpoint features and the radial basis, then
+produces separate row and column factors for the two integrals.
 
 ```text
-U, V: [edge, K, density_rank, 3]
+U, V: [edge, K, density_rank, 3, 2]
 ```
 
-and the model forms
+For integral type $k\in\{H,J\}$, the model forms
 
 $$
-P^{(e)}_{abm} = \sum_r U^{(e)}_{arm}V^{(e)}_{brm}.
+P^{(e)}_{abmk} = \sum_r U^{(e)}_{armk}V^{(e)}_{brmk}.
 $$
 
-Thus `P` has shape `[edge, K, K, 3]`, matching the spline `H` and `J`
-tensors. The edge contribution includes the smooth cutoff envelope used by the
-radial features:
+The spline contribution on each edge is
 
 $$
-E_e = C(R_e)\sum_{abm}P^{(e)}_{abm}
-\left(H^{(e)}_{abm}+J^{(e)}_{abm}\right).
+E_e = C(R_e)\sum_{abm}\left(P^{(e)}_{abmH}H^{(e)}_{abm}
+                         + P^{(e)}_{abmJ}J^{(e)}_{abm}\right).
 $$
 
-`C(R)` and its first two derivatives go continuously to zero at the graph
-cutoff, avoiding an energy jump when an edge leaves the neighbor graph.
+The cutoff envelope $C(R)$ takes the spline and optional learned edge
+energy smoothly to zero at the graph cutoff.
 
 `P` is learned independently for each directed graph edge. It is not constrained
 to be proper Hermitian or anything. No SCF or proper DFT solving loop happens.
@@ -149,13 +165,16 @@ The complete molecular prediction is
 
 $$
 E = E_{\mathrm{reference}} + E_{\mathrm{node}}
-  + E_{P(H+J)} + E_{\mathrm{aux}}.
+  + E_{\mathrm{spline}} + E_{\mathrm{edge}} + E_{\mathrm{aux}}.
 $$
 
-- `E_reference` is a learned element baseline energy initialized by least squares
-  from molecular compositions and target energies.
+- `E_reference` sums fixed, dataset-specific element coefficients fit by least
+  squares on training compositions and target energies. Both models train on
+  residuals after subtracting that same reference.
 - `E_node` is a scalar neural readout from the final node features.
-- `E_P(H+J)` is the spline and projection based compution.
+- `E_spline` sums the learned contractions with the fixed spline integrals.
+- `E_edge` is an optional learned edge readout from the same projected features.
+  Its directed-edge sum is halved. Set `edge_residual=False` in `PROJECT` to omit it.
 - `E_aux` is a small learnable ZBL short range repulsion + damped
   dispersion heuristic with a smooth cutoff (simple aux energy)
 
@@ -166,20 +185,39 @@ $$
 $$
 
 
-## Setup and use
+## Colab comparison
+
+Open `notebook.ipynb` in a Colab GPU runtime and run all cells. The notebook
+builds its spline table and samples 96 training and 24 held-out frames per
+usable dataset from rMD17, 3BPA, ISO17, MD22, and ANI-1x. It reuses saved
+frames from `spline_force_run` or `five_dataset_run` when available.
+
+Edit `PROJECT` in the **DFTMACE** section to change `tp_rank` or other model
+settings. The **Stock MACE comparison** section sets the candidate widths and
+an 8 GiB paired VRAM budget by default. The first run probes both models and
+optimizers at the shared batch size and locks the largest passing candidate
+for subsequent DFTMACE configurations in the same comparison group.
+
+Each project configuration saves its checkpoints and metrics in a separate
+`tp<rank>-<id>` directory under the comparison group. Run the same settings
+again to resume. Change the project settings to start a fresh matched run
+using the same frames. Set `reuse_frames_from=None` and choose a new data
+`run_dir` to resample and retry skipped sources.
+
+## Generate a spline table separately
 
 Make a table like:
 
 ```bash
 python -m pip install numpy scipy pyscf basis-set-exchange
-python contractedgen2.py \
+python spline_gen.py \
   --elements 1 6 7 8 \
   --basis 6-31g \
   --shell-count 4 \
   --r-min 0.5 \
   --r-max 5.0 \
   --num-points 120 \
-  --output pairwise_splines_valence.npy
+  --output splines.npy
 ```
 
-Then run the notebook in colab (or not for extra pain).
+The notebook generates and caches its own table on first run.

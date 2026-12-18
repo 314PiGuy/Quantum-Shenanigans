@@ -182,12 +182,15 @@ def integrate(
 ) -> dict[str, np.ndarray]:
     '''Compute integrals for the pair (z aligned) and a given dist'''
     
+    # PySCF normalizes contractions. Keep zero padding out of its basis.
+    active_a = [index for index, (_, _, coeffs) in enumerate(shells_a) if any(coeffs)]
+    active_b = [index for index, (_, _, coeffs) in enumerate(shells_b) if any(coeffs)]
     molecule = pyscf_mol(
         id_a,
         id_b,
         dist,
-        shells_a,
-        shells_b,
+        [shells_a[index] for index in active_a],
+        [shells_b[index] for index in active_b],
     )
 
     core = molecule.intor('int1e_kin') + molecule.intor('int1e_nuc') # kinetic energy of electrons + interactions between nuclei and electron clouds
@@ -206,21 +209,21 @@ def integrate(
         )
 
     ao_loc = molecule.ao_loc_nr()
-    shells_a = [
+    molecule_shells_a = [
         shell for shell in range(molecule.nbas) if molecule.bas_atom(shell) == 0
     ]
-    shells_b = [
+    molecule_shells_b = [
         shell for shell in range(molecule.nbas) if molecule.bas_atom(shell) == 1
     ]
-    if len(shells_a) != n_shells_a or len(shells_b) != n_shells_b:
-        raise RuntimeError('your shells are fricked')
+    if len(molecule_shells_a) != len(active_a) or len(molecule_shells_b) != len(active_b):
+        raise RuntimeError('PySCF shell counts differ from the active basis')
 
-    for index_a, molecule_shell_a in enumerate(shells_a):
+    for index_a, molecule_shell_a in zip(active_a, molecule_shells_a, strict=True):
         AM_a = molecule.bas_angular(molecule_shell_a)
         ao_start_a = ao_loc[molecule_shell_a]
 
         # the returned intor matrices have values for each pairing of AOs from a and b. This uses the mapping to pick out the right AOs to use.
-        for index_b, molecule_shell_b in enumerate(shells_b):
+        for index_b, molecule_shell_b in zip(active_b, molecule_shells_b, strict=True):
             AM_b = molecule.bas_angular(molecule_shell_b)
             ao_start_b = ao_loc[molecule_shell_b]
 
@@ -394,7 +397,7 @@ def main() -> None:
     build_table(
         args.elements,
         basis=args.basis,
-        n_shells=args.n_shells,
+        n_shells=args.shell_count,
         r_min=args.r_min,
         r_max=args.r_max,
         n_points=args.num_points,
